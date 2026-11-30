@@ -691,7 +691,7 @@ td .muted,.muted{color:var(--txt-3)}
       <div class="sidebar-foot">
         <div class="sync-pill"><span class="dot"></span> <span id="sync-label">Offline · salvo localmente</span></div>
         <a class="nav-item small" onclick="App.logout()"><span class="ico">⏻</span> Sair</a>
-        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.4 · olho de privacidade em Vendas do Dia</div>
+        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.6 · relatório contábil por transação (conciliação)</div>
       </div>
     </aside>
     <div class="sidebar-overlay" id="sidebar-overlay" onclick="App.toggleSidebar(false)"></div>
@@ -1181,8 +1181,9 @@ const Cloud = {
 
   /* "dirty" = há alterações locais confirmadas que ainda NÃO foram enviadas à nuvem.
      Enquanto dirty, NUNCA sobrescrevemos o local com a nuvem (evita perder vendas). */
-  markDirty() { try { localStorage.setItem('rg_dirty', '1'); } catch (e) { } },
+  markDirty() { try { localStorage.setItem('rg_dirty', '1'); localStorage.setItem('rg_dirtyseq', String((parseInt(localStorage.getItem('rg_dirtyseq') || '0', 10) || 0) + 1)); } catch (e) { } },
   isDirty() { return localStorage.getItem('rg_dirty') === '1'; },
+  dirtySeq() { return localStorage.getItem('rg_dirtyseq') || '0'; },
   clearDirty() { try { localStorage.removeItem('rg_dirty'); } catch (e) { } },
 
   cfg() {
@@ -1260,15 +1261,26 @@ const Cloud = {
   async doPush() {
     if (!this.configured() || this.pushing) return;
     this.pushing = true; this.status('Sincronizando…', true);
+    const seqInicio = this.dirtySeq(); // nº de alterações no momento do envio
     try {
       const newRev = this.rev() + 1;
       await this.push(DB.state(), newRev);
-      this.setRev(newRev); this.clearDirty(); this._offline = false; // só limpa "dirty" APÓS o envio ter sucesso
+      this.setRev(newRev); this._offline = false;
+      // Só considera "sincronizado" se NENHUMA venda nova foi salva durante o envio.
+      // Se chegou algo no meio, mantém dirty e drena logo em seguida (não perde venda).
+      if (this.dirtySeq() === seqInicio) this.clearDirty();
       this.log('push', true, 'rev ' + newRev);
-      this.showState();
+      this.pushing = false; this.showState();
+      // Se novas vendas foram salvas DURANTE este envio, drena a fila já — sem esperar o poll de 45s.
+      if (this.isDirty()) { clearTimeout(this.pushTimer); this.pushTimer = setTimeout(() => this.doPush(), 300); }
     }
-    catch (e) { console.warn('push falhou (dados seguros no aparelho)', e); this._offline = true; this.log('push', false, String(e && e.message || e)); this.showState(); }
-    this.pushing = false;
+    catch (e) {
+      console.warn('push falhou (dados seguros no aparelho)', e); this._offline = true;
+      this.log('push', false, String(e && e.message || e));
+      this.pushing = false; this.showState();
+      // Re-tenta sozinho em alguns segundos (não espera o poll); os dados já estão salvos no aparelho.
+      clearTimeout(this.pushTimer); this.pushTimer = setTimeout(() => this.doPush(), 4000);
+    }
   },
   async checkRemote() {
     if (!this.configured() || this.pushing) return;
@@ -4199,7 +4211,7 @@ Modules.vendasDia = function () {
     <div><h1>Vendas do Dia</h1><p>Tudo o que foi vendido, por quanto e qual o resultado financeiro</p></div>
     <div class="actions">
       <button class="btn-ghost vd-eye" id="vd-eye" onclick="Modules.vdPrivToggle()" title="Ocultar/mostrar valores" aria-label="Ocultar ou mostrar valores"></button>
-      ${App.canFinance() ? '<button class="btn-ghost" onclick="Modules.vdExportXlsx()">⬇️ Excel</button><button class="btn-ghost" onclick="Modules.vdExportPdf()">🖨️ PDF</button>' : ''}
+      ${App.canFinance() ? '<button class="btn-ghost" onclick="Modules.vdExportXlsx()">⬇️ Excel</button><button class="btn-ghost" onclick="Modules.vdExportContabil()" title="Excel por transação (ano) para conciliar com banco e maquininha">📄 Contábil (ano)</button><button class="btn-ghost" onclick="Modules.vdExportPdf()">🖨️ PDF</button>' : ''}
       <button class="btn-primary" onclick="App.go('pdv')">🛒 Nova venda</button>
     </div>
   </div>
@@ -4655,6 +4667,51 @@ Modules.vdExportXlsx = function () {
   Exporter.xlsx('vendas-rico-games-' + new Date().toISOString().slice(0, 10) + '.xlsx', 'Vendas', aoa);
 };
 
+/* Relatório para a CONTABILIDADE — uma linha por forma de pagamento (transação),
+   para conciliar com os extratos do banco (PIX/dinheiro) e da maquininha (cartão).
+   Período: ano corrente. Só vendas não canceladas. Valor bruto da transação. */
+Modules.vdExportContabil = function () {
+  if (!App.canFinance()) return Toast.err('Você não tem permissão para exportar dados financeiros.');
+  const r = x => Math.round((+x || 0) * 100) / 100;
+  const now = new Date(), ano = now.getFullYear();
+  const ini = new Date(ano, 0, 1, 0, 0, 0, 0), fim = new Date(ano, 11, 31, 23, 59, 59, 999);
+  const p2 = n => String(n).padStart(2, '0');
+  const fD = d => { const x = new Date(d); return p2(x.getDate()) + '/' + p2(x.getMonth() + 1) + '/' + x.getFullYear(); };
+  const fH = d => { const x = new Date(d); return p2(x.getHours()) + ':' + p2(x.getMinutes()); };
+  const grupo = k => { k = (k || '').toLowerCase(); if (k.indexOf('pix') >= 0) return 'PIX'; if (k.indexOf('dinheiro') >= 0) return 'Dinheiro'; if (k.indexOf('débito') >= 0 || k.indexOf('debito') >= 0) return 'Débito'; if (k.indexOf('créd') >= 0 || k.indexOf('cred') >= 0 || /\d+\s*x/.test(k)) return 'Crédito'; if (k.indexOf('boleto') >= 0 || k.indexOf('financ') >= 0) return 'Financeira/Boleto'; return k ? (k.charAt(0).toUpperCase() + k.slice(1)) : 'Outro'; };
+
+  const vendas = DB.all('vendas')
+    .filter(v => !v.cancelada && (() => { const t = new Date(v.data); return t >= ini && t <= fim; })())
+    .sort((a, b) => new Date(a.data) - new Date(b.data) || ((a.numero || 0) - (b.numero || 0)));
+
+  const linhas = [], resumo = {}; let nTx = 0, totTx = 0;
+  vendas.forEach(v => (v.pagamentos || []).forEach(p => {
+    const tipo = p.tipo || p.forma || p.method || '—';
+    const parc = parseInt(p.parcelas) || 1;
+    const forma = tipo + (parc > 1 ? ' ' + parc + 'x' : '');
+    const g = grupo(tipo), val = r(p.valor);
+    linhas.push([fD(v.data), fH(v.data), '#' + (v.numero || String(v.id).slice(-4)), v.cliente || '', g, forma, parc, val]);
+    resumo[g] = resumo[g] || { n: 0, v: 0 }; resumo[g].n++; resumo[g].v += val; nTx++; totTx += val;
+  }));
+
+  const aoa = [];
+  aoa.push(['Rico Games — Relatório de vendas para a contabilidade']);
+  aoa.push(['Período', fD(ini) + ' a ' + fD(fim)]);
+  aoa.push(['Gerado em', now.toLocaleString('pt-BR')]);
+  aoa.push(['Observação', 'Uma linha por forma de pagamento (transação). Não inclui vendas canceladas. Produto usado recebido em troca não é transação financeira e não aparece aqui. Valor = bruto da transação (o cartão credita o líquido após a taxa).']);
+  aoa.push([]);
+  aoa.push(['RESUMO POR FORMA DE PAGAMENTO (para bater com os extratos)']);
+  aoa.push(['Grupo', 'Nº de transações', 'Valor total (R$)']);
+  Object.keys(resumo).sort((a, b) => resumo[b].v - resumo[a].v).forEach(g => aoa.push([g, resumo[g].n, r(resumo[g].v)]));
+  aoa.push(['TOTAL', nTx, r(totTx)]);
+  aoa.push([]);
+  aoa.push(['DETALHE — TRANSAÇÃO A TRANSAÇÃO (' + linhas.length + ' transações · ' + vendas.length + ' vendas)']);
+  aoa.push(['Data', 'Hora', 'Nº Venda', 'Cliente', 'Grupo', 'Forma de pagamento', 'Parcelas', 'Valor (R$)']);
+  linhas.forEach(l => aoa.push(l));
+
+  Exporter.xlsx('Rico-Games-Contabil-' + ano + '.xlsx', 'Vendas ' + ano, aoa);
+};
+
 Modules.vdExportPdf = function () {
   const d = this.vdData();
   const kp = (l, v) => `<div class="k"><div class="l">${l}</div><div class="v">${v}</div></div>`;
@@ -4981,9 +5038,11 @@ const Cupom = {
   },
   prazoStr(g) { return g.prazo > 0 ? (g.prazo + ' ' + g.unidade) : 'sem garantia'; },
   snapshot(venda) {
-    const c = this.get();
+    // Guardamos SÓ a garantia por item (o que muda por venda). A config do cupom (loja, campos,
+    // textos) NÃO é duplicada em cada venda — a impressão usa a config atual (Cupom.get()).
+    // Isso evita inflar o estado (cada venda carregava ~1,6 KB de config repetida).
     const itens = (venda.itens || []).map(i => { const g = this.garantiaItem(i.categoria, i.condicao); return { nome: i.nome, serie: (DB.get('produtos', i.produtoId) || {}).serie || '', condicao: i.condicao, prazo: g.prazo, unidade: g.unidade }; });
-    return { cfg: c, itens };
+    return { itens };
   }
 };
 
