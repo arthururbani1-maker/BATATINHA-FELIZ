@@ -691,7 +691,7 @@ td .muted,.muted{color:var(--txt-3)}
       <div class="sidebar-foot">
         <div class="sync-pill"><span class="dot"></span> <span id="sync-label">Offline · salvo localmente</span></div>
         <a class="nav-item small" onclick="App.logout()"><span class="ico">⏻</span> Sair</a>
-        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.6 · relatório contábil por transação (conciliação)</div>
+        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.7 · download compatível com Safari</div>
       </div>
     </aside>
     <div class="sidebar-overlay" id="sidebar-overlay" onclick="App.toggleSidebar(false)"></div>
@@ -1543,8 +1543,10 @@ const Exporter = (function () {
     const blob = new Blob([data], { type: mime || 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = filename; document.body.appendChild(a); a.click();
-    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 200);
+    a.href = url; a.download = filename; a.rel = 'noopener'; a.style.display = 'none';
+    document.body.appendChild(a); a.click();
+    // Safari precisa de mais tempo antes de liberar o blob — 200ms causava "WebKitBlobResource error 1".
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} a.remove(); }, 60000);
   }
 
   return {
@@ -5617,8 +5619,10 @@ Modules.cfgBackupDownload = function () {
     const data = DB.exportJSON();
     const blob = new Blob([data], { type: 'application/json' });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'rico-games-backup-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
-    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+    const _u = URL.createObjectURL(blob);
+    a.href = _u; a.download = 'rico-games-backup-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json'; a.rel = 'noopener'; a.style.display = 'none';
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { try { URL.revokeObjectURL(_u); } catch (e) {} a.remove(); }, 60000); // Safari precisa de tempo p/ baixar
     Toast.ok('Cópia de segurança baixada.');
   } catch (e) { Toast.err('Falha ao gerar o backup.'); }
 };
@@ -9294,10 +9298,12 @@ if (typeof Modules !== 'undefined') { Modules.planejamento = function () { retur
 
   function _baixarArquivo(nome, conteudo, mime) {
     const blob = new Blob([conteudo], { type: mime || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = nome;
+    a.href = url; a.download = nome; a.rel = 'noopener'; a.style.display = 'none';
     document.body.appendChild(a); a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+    // Safari: liberar o blob cedo demais quebrava o download ("WebKitBlobResource error 1").
+    setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) {} a.remove(); }, 60000);
   }
 
   /* ---------- 1) JSON COMPLETO ---------- */
