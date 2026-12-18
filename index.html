@@ -691,7 +691,7 @@ td .muted,.muted{color:var(--txt-3)}
       <div class="sidebar-foot">
         <div class="sync-pill"><span class="dot"></span> <span id="sync-label">Offline · salvo localmente</span></div>
         <a class="nav-item small" onclick="App.logout()"><span class="ico">⏻</span> Sair</a>
-        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.8 · sync à prova de 2 PCs + compactar dados</div>
+        <div style="font-size:10.5px;color:var(--txt-3);padding:6px 4px 0;opacity:.8">versão 8.9 · gravação à prova de abas + confirmação de entrada</div>
       </div>
     </aside>
     <div class="sidebar-overlay" id="sidebar-overlay" onclick="App.toggleSidebar(false)"></div>
@@ -745,6 +745,8 @@ const DB = (function () {
     'financeiro', 'caixa', 'fechamentos', 'taxas', 'usuarios', 'modelosUsados', 'prevendas', 'usadosPendentes', 'cenarios', 'config'
   ];
   let state = null;
+  let _lastEncoded = null;   // última string que ESTE aparelho gravou no localStorage
+  let _storageBound = false; // garante um único listener do evento 'storage'
 
   /* ---- Compressão do estado no armazenamento local (economiza ~20x de espaço) ----
      A nuvem continua recebendo o objeto puro (DB.state()); só a cópia local é comprimida.
@@ -844,18 +846,48 @@ const DB = (function () {
   function load() {
     // Recupera espaço da 2ª cópia de backup (modelo antigo de 2 slots) — agora usamos 1 só.
     try { localStorage.removeItem('rg_backup2'); localStorage.removeItem('rg_backup2_at'); } catch (_) {}
-    state = parseStored(localStorage.getItem(KEY));
+    const raw = localStorage.getItem(KEY);
+    _lastEncoded = raw; // marca o que já está gravado (evita re-mesclar com o próprio dado na 1ª gravação)
+    state = parseStored(raw);
     if (!state || !state.produtos) { state = seed(); save(); }
     normalize(); bumpVerFromState();
+    // Ouve gravações de OUTRA aba do mesmo navegador: funde na hora (nunca apaga) e atualiza a tela.
+    if (!_storageBound && typeof window !== 'undefined' && window.addEventListener) {
+      _storageBound = true;
+      window.addEventListener('storage', function (e) {
+        if (!e || e.key !== KEY || !e.newValue) return;
+        try {
+          const other = parseStored(e.newValue);
+          if (other && other.produtos) {
+            mergeCollections(other, false); _lastEncoded = e.newValue;
+            if (typeof App !== 'undefined' && App.refresh) App.refresh();
+          }
+        } catch (_) {}
+      });
+    }
     return state;
   }
   function isQuota(e) { return !!e && (e.name === 'QuotaExceededError' || e.code === 22 || e.code === 1014 || /quota|exceed/i.test(e.message || '')); }
-  function trySet() { try { localStorage.setItem(KEY, encodeState()); return true; } catch (e) { return false; } }
+  function _write(enc) { localStorage.setItem(KEY, enc); _lastEncoded = enc; }
+  function trySet() { try { _write(encodeState()); return true; } catch (e) { return false; } }
+  // MESCLA ANTES DE GRAVAR: se OUTRA aba/processo (ou a nuvem) gravou no armazenamento desde a nossa
+  // última escrita, juntamos o conteúdo de lá ao nosso ANTES de sobrescrever. Assim, abrir o sistema em
+  // duas abas no mesmo PC nunca mais apaga um cadastro feito na outra aba. União por id — nada é apagado.
+  let _inMergeCheck = false;
+  function mergeFromStorageIfChanged() {
+    if (_inMergeCheck) return;              // evita reentrância (mergeCollections também persiste)
+    let curRaw = null;
+    try { curRaw = localStorage.getItem(KEY); } catch (e) { return; }
+    if (!curRaw || curRaw === _lastEncoded) return; // ninguém mexeu desde nossa última gravação
+    const other = parseStored(curRaw);
+    if (other && other.produtos) { _inMergeCheck = true; try { mergeCollections(other, false); } finally { _inMergeCheck = false; } }
+  }
   // Grava o estado. Se o armazenamento do navegador encher (QuotaExceededError), libera espaço em etapas
   // e tenta de novo — SEM nunca descartar vendas, produtos ou financeiro. Só apara o log de movimentações
   // (auditoria) como último recurso. Assim uma venda nunca deixa de ser salva por falta de espaço.
   function persist() {
-    try { localStorage.setItem(KEY, encodeState()); return; }
+    mergeFromStorageIfChanged();
+    try { _write(encodeState()); return; }
     catch (e) { if (!isQuota(e)) throw e; }
     // 1) descarta a 2ª cópia de backup (a mais antiga)
     try { localStorage.removeItem('rg_backup2'); localStorage.removeItem('rg_backup2_at'); } catch (_) {}
@@ -873,7 +905,7 @@ const DB = (function () {
       if (trySet()) return;
     }
     // 4) se ainda não couber, propaga o erro (o aviso na tela aparece) — nada foi perdido
-    localStorage.setItem(KEY, encodeState());
+    _write(encodeState());
   }
   function save() { persist(); if (typeof Cloud !== 'undefined' && Cloud.afterLocalSave) Cloud.afterLocalSave(); }
   // Guarda até 2 pontos de backup (rotativos) do estado ANTES de qualquer sobrescrita
@@ -977,6 +1009,13 @@ const DB = (function () {
 
   function reset() { localStorage.removeItem(KEY); state = seed(); save(); }
   function exportJSON() { return JSON.stringify(state, null, 2); }
+
+  /* Relê um registro DIRETO do armazenamento (decodificado) — usado para CONFIRMAR que uma
+     gravação realmente persistiu, em vez de confiar só no estado em memória. */
+  function readBack(c, id) {
+    try { const obj = parseStored(localStorage.getItem(KEY)); return (obj && Array.isArray(obj[c])) ? (obj[c].find(x => x.id === id) || null) : null; }
+    catch (e) { return null; }
+  }
 
   /* Tamanho atual do estado persistido (bytes reais no localStorage). */
   function storageBytes() { try { const s = localStorage.getItem(KEY); return s ? s.length : 0; } catch (e) { return 0; } }
@@ -1189,7 +1228,7 @@ const DB = (function () {
     return m.sort((a, b) => new Date(b.data) - new Date(a.data));
   }
 
-  return { load, save, all, get, insert, update, remove, logMov, logFin, reset, exportJSON, importState, restoreBackup, backupInfo, recordCount, mergeRemote, mergeImport, uid, snapshotBackup, compact, storageBytes, state: () => state };
+  return { load, save, all, get, insert, update, remove, logMov, logFin, reset, exportJSON, importState, restoreBackup, backupInfo, recordCount, mergeRemote, mergeImport, uid, snapshotBackup, compact, storageBytes, readBack, state: () => state };
 })();
 
 </script>
@@ -2197,17 +2236,26 @@ const Modules = {
     const somaPag = pags.reduce((s, p) => s + (+p.valor || 0), 0);
     if (Math.abs(somaPag - totV) > 0.01) return Toast.err('A soma das formas de pagamento (' + Fmt.brl(somaPag) + ') deve ser igual ao total da compra (' + Fmt.brl(totV) + ').');
     const resp = (typeof App !== 'undefined' && App.user() && App.user().nome) ? App.user().nome : 'Admin';
-    // ---- atualiza estoque e custo médio ----
-    this.entradaLines.forEach(l => {
-      const p = DB.get('produtos', l.produtoId); if (!p) return;
-      const qtdNova = p.qtd + l.qtd;
-      const custoMedio = qtdNova ? (((p.custoMedio || p.custo || 0) * p.qtd) + (l.custo * l.qtd)) / qtdNova : l.custo;
-      const ents = (p.entradas || []).slice();
-      ents.unshift({ data, tipo: 'Entrada de estoque', qtd: l.qtd, custoUnit: l.custo, fornecedor: pags.map(x => x.forma).join(' + '), obs, responsavel: resp });
-      DB.update('produtos', l.produtoId, { qtd: qtdNova, custo: l.custo, custoMedio: Math.round(custoMedio * 100) / 100, entradas: ents });
-    });
+    // Guarda a quantidade esperada por produto para CONFERIR depois que gravar (confirmação real).
+    const esperado = {};
+    this.entradaLines.forEach(l => { const p = DB.get('produtos', l.produtoId); if (p) esperado[l.produtoId] = (p.qtd || 0) + l.qtd; });
+    let compra;
+    try {
+      // ---- atualiza estoque e custo médio ----
+      this.entradaLines.forEach(l => {
+        const p = DB.get('produtos', l.produtoId); if (!p) return;
+        const qtdNova = p.qtd + l.qtd;
+        const custoMedio = qtdNova ? (((p.custoMedio || p.custo || 0) * p.qtd) + (l.custo * l.qtd)) / qtdNova : l.custo;
+        const ents = (p.entradas || []).slice();
+        ents.unshift({ data, tipo: 'Entrada de estoque', qtd: l.qtd, custoUnit: l.custo, fornecedor: pags.map(x => x.forma).join(' + '), obs, responsavel: resp });
+        DB.update('produtos', l.produtoId, { qtd: qtdNova, custo: l.custo, custoMedio: Math.round(custoMedio * 100) / 100, entradas: ents });
+      });
+    } catch (e) {
+      Toast.err('❌ Falha ao gravar a entrada. NADA foi confirmado — confira e tente de novo. (' + (e && e.message || e) + ')');
+      return; // não limpa a tela: o operador vê os produtos e pode repetir
+    }
     // ---- registro da compra (histórico) ----
-    const compra = DB.insert('compras', {
+    compra = DB.insert('compras', {
       data, responsavel: resp, obs, total: totV, origem: 'entrada', status: 'recebido',
       origemPagamento: origem, formaPagamento: pags.map(p => p.forma).join(' + '),
       itens: this.entradaLines.map(l => ({ nome: l.nome, sku: l.sku, produtoId: l.produtoId, qtd: l.qtd, custo: l.custo, condicao: (DB.get('produtos', l.produtoId) || {}).condicao || 'novo' })),
@@ -2230,7 +2278,15 @@ const Modules = {
       }
     });
     DB.logMov('compra', 'Compra lançada — ' + this.entradaLines.map(l => l.qtd + 'x ' + l.nome).join(', ') + ' · ' + pags.map(p => p.forma).join(' + ') + (obs ? ' · ' + obs : ''), { valor: totV, refId: compra.id });
-    Toast.ok('Entrada registrada! Estoque, custo médio e financeiro atualizados.');
+    // ---- CONFIRMAÇÃO EFETIVA: relê do armazenamento e confere que a compra e as quantidades ----
+    //       realmente ficaram gravadas, antes de dizer "sucesso". (prioridade: integridade dos dados)
+    const compraOk = !!DB.readBack('compras', compra.id);
+    const faltou = Object.keys(esperado).filter(id => { const p = DB.readBack('produtos', id); return !p || p.qtd !== esperado[id]; });
+    if (!compraOk || faltou.length) {
+      Toast.err('⚠️ A entrada pode NÃO ter sido salva corretamente — confira o estoque antes de prosseguir. A tela foi mantida para você repetir, se precisar.');
+      return;
+    }
+    Toast.ok('✅ Entrada confirmada e gravada (conferida no armazenamento). Estoque, custo médio e financeiro atualizados.');
     this.entradaLines = []; this.entPagLines = [{ forma: 'Dinheiro', valor: 0 }]; App.go('estoque');
   },
 
